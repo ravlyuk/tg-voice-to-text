@@ -11,7 +11,7 @@ from voice_bot.errors import AllModelsExhaustedError, ApiError, UserFacingError,
 from voice_bot.model_chain import DEFAULT_QUOTA_BACKOFF_S, ModelCooldowns, run_with_fallback
 from voice_bot.providers.gemini import GeminiClient
 from voice_bot.providers.groq import GroqClient
-from voice_bot.text_utils import SPOKEN_CYRILLIC_RATIO, cyrillic_ratio, is_suspiciously_english, normalize_bullets
+from voice_bot.text_utils import SPOKEN_CYRILLIC_RATIO, cyrillic_ratio, format_summary, is_suspiciously_english
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +36,14 @@ TRANSCRIBE_PROMPT = (
     "Return an empty response if there is no speech."
 )
 SUMMARY_PROMPT = (
-    "Write a short summary of this voice message transcript. Use the same language as the transcript. "
-    "Keep only the key points in 1-4 short sentences or bullet points. Return only the summary.\n"
+    "Summarize this voice-message transcript for someone who will not listen to it.\n"
+    "Write in the same language as the transcript. Do not translate.\n"
+    "Make it easy to scan:\n"
+    "- First line: one short written sentence about what the message is about.\n"
+    '- Then 2 to 6 lines. Each line starts with "• " and states one fact, decision or request.\n'
+    "Drop filler, repetitions and false starts. Do not retell the message word for word "
+    "and do not add anything that was not said.\n"
+    "Return only the summary, with no title and no commentary.\n\n"
     "Transcript:\n"
 )
 
@@ -167,7 +173,7 @@ class Transcriber:
         if self._groq is not None and self._cooldowns.has_available(GROQ_SUMMARY_MODELS):
             groq = self._groq
             try:
-                summary = normalize_bullets(
+                summary = format_summary(
                     await run_with_fallback(
                         GROQ_SUMMARY_MODELS, self._cooldowns, lambda model: groq.chat(model, prompt)
                     )
@@ -206,7 +212,7 @@ class Transcriber:
 
 
 def _finalize_summary(raw: str) -> str:
-    summary = normalize_bullets(raw)
+    summary = format_summary(raw)
     if not summary:
         raise UserFacingError(texts.SUMMARY_EMPTY)
     return summary

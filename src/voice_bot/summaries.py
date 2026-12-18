@@ -13,10 +13,18 @@ type MessageKey = tuple[int, int]
 type SummaryKey = tuple[int, int, str]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass
 class StoredTranscript:
+    """One transcript as it is currently shown: full text split into the messages on screen."""
+
     full_text: str
-    first_chunk: str
+    chunks: tuple[str, ...]
+    message_ids: list[int]
+    thread_id: int | None = None
+
+    @property
+    def anchor_id(self) -> int:
+        return self.message_ids[0]
 
 
 class _BoundedDict[K, V]:
@@ -49,8 +57,21 @@ class SummaryStore:
     def summary_key(chat_id: int, message_id: int, transcript: str) -> SummaryKey:
         return chat_id, message_id, hashlib.sha256(transcript.encode()).hexdigest()
 
-    def remember_transcript(self, chat_id: int, message_id: int, full_text: str, first_chunk: str) -> None:
-        self._transcripts.put((chat_id, message_id), StoredTranscript(full_text, first_chunk))
+    def remember_transcript(
+        self,
+        chat_id: int,
+        message_ids: list[int],
+        full_text: str,
+        chunks: list[str],
+        thread_id: int | None,
+    ) -> StoredTranscript:
+        stored = StoredTranscript(full_text, tuple(chunks), list(message_ids), thread_id)
+        for message_id in message_ids:
+            self._transcripts.put((chat_id, message_id), stored)
+        return stored
+
+    def bind(self, chat_id: int, message_id: int, stored: StoredTranscript) -> None:
+        self._transcripts.put((chat_id, message_id), stored)
 
     def transcript(self, chat_id: int, message_id: int) -> StoredTranscript | None:
         return self._transcripts.get((chat_id, message_id))

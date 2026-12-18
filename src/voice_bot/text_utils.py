@@ -5,7 +5,9 @@ MIN_LETTERS_FOR_LANGUAGE_CHECK = 12
 MOSTLY_LATIN_RATIO = 0.8
 SPOKEN_CYRILLIC_RATIO = 0.4
 
-_BULLET_PATTERN = re.compile(r"^\s*[-*]\s+", re.MULTILINE)
+_BULLET_PATTERN = re.compile(r"^\s*(?:[-*]|\d{1,2}[.)])\s+", re.MULTILINE)
+_THOUGHT_PATTERN = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_SUMMARY_LABEL_PATTERN = re.compile(r"^(?:summary|вижимка|стисла вижимка)\s*:\s*", re.IGNORECASE)
 
 
 def _letters(text: str) -> list[str]:
@@ -38,6 +40,22 @@ def cyrillic_ratio(text: str) -> float:
 
 def normalize_bullets(text: str) -> str:
     return _BULLET_PATTERN.sub("• ", text or "").strip()
+
+
+def format_summary(text: str) -> str:
+    """Turn a model answer into a short lead sentence plus bullet points."""
+    cleaned = _THOUGHT_PATTERN.sub("", text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+    cleaned = _SUMMARY_LABEL_PATTERN.sub("", normalize_bullets(cleaned)).strip()
+    if not cleaned or "•" in cleaned or len(cleaned) < 180:
+        return cleaned
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?…])\s+", cleaned) if part.strip()]
+    if len(sentences) < 2:
+        return cleaned
+    lead, *points = sentences
+    return lead + "\n" + "\n".join(f"• {point}" for point in points[:6])
 
 
 def split_for_telegram(text: str, limit: int = 4096) -> list[str]:

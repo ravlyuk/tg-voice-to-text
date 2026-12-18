@@ -143,18 +143,26 @@ async def _deliver_transcript(bot: Bot, status: Message, transcript: str, summar
         await _show(status, texts.NO_SPEECH)
         return
     chunks = split_for_telegram(transcript)
-    is_multipart = len(chunks) > 1
-    markup = _summary_keyboard("summary", is_multipart) if can_summarize(transcript) else None
-    shown = await _show(status, chunks[0], markup)
-    if markup is not None:
-        summaries.remember_transcript(shown.chat.id, shown.message_id, transcript, chunks[0])
-    for chunk in chunks[1:]:
-        await bot.send_message(
-            shown.chat.id,
-            chunk,
-            message_thread_id=shown.message_thread_id if shown.is_topic_message else None,
-            reply_parameters=ReplyParameters(message_id=shown.message_id, allow_sending_without_reply=True),
-        )
+    wants_summary = can_summarize(transcript)
+    shown = status
+    message_ids: list[int] = []
+    for index, chunk in enumerate(chunks):
+        is_last = index == len(chunks) - 1
+        markup = _summary_keyboard("summary", len(chunks) > 1) if wants_summary and is_last else None
+        if index == 0:
+            shown = await _show(status, chunk, markup)
+        else:
+            shown = await bot.send_message(
+                shown.chat.id,
+                chunk,
+                message_thread_id=shown.message_thread_id if shown.is_topic_message else None,
+                reply_parameters=ReplyParameters(message_id=shown.message_id, allow_sending_without_reply=True),
+                reply_markup=markup,
+            )
+        message_ids.append(shown.message_id)
+    if wants_summary:
+        thread_id = shown.message_thread_id if shown.is_topic_message else None
+        summaries.remember_transcript(shown.chat.id, message_ids, transcript, chunks, thread_id)
 
 
 async def _show(status: Message, text: str, markup: InlineKeyboardMarkup | None = None) -> Message:
@@ -178,34 +186,34 @@ async def handle_summary_toggle(
     if not isinstance(message, Message):
         await callback.answer(texts.SUMMARY_UNAVAILABLE, show_alert=True)
         return
-    chat_id, message_id = message.chat.id, message.message_id
-    stored = summaries.transcript(chat_id, message_id)
+    chat_id = message.chat.id
+    stored = summaries.transcript(chat_id, message.message_id)
 
     if callback_data.action == "full":
         if stored is None:
             await callback.answer(texts.SUMMARY_UNAVAILABLE, show_alert=True)
             return
-        await _edit_quietly(message, stored.first_chunk, _summary_keyboard("summary", callback_data.is_multipart))
+        await _show_full_text(bot, summaries, chat_id, stored)
         await callback.answer()
         return
 
     if stored is None:
-        # After a restart the full single-part transcript is still the message text itself.
+        # After a restart a single-part transcript is still the message text itself.
         if callback_data.is_multipart or not message.text:
             await callback.answer(texts.SUMMARY_UNAVAILABLE, show_alert=True)
             return
-        stored = StoredTranscript(message.text, message.text)
-        summaries.remember_transcript(chat_id, message_id, stored.full_text, stored.first_chunk)
+        thread_id = message.message_thread_id if message.is_topic_message else None
+        stored = summaries.remember_transcript(chat_id, [message.message_id], message.text, [message.text], thread_id)
 
-    key = summaries.summary_key(chat_id, message_id, stored.full_text)
+    key = summaries.summary_key(chat_id, stored.anchor_id, stored.full_text)
     if summaries.is_loading(key):
         await callback.answer(texts.SUMMARY_LOADING)
         return
-    full_text_keyboard = _summary_keyboard("full", callback_data.is_multipart)
+    is_multipart = len(stored.chunks) > 1
     cached = summaries.summary(key)
     if cached is not None:
-        await _edit_quietly(message, cached, full_text_keyboard)
         await callback.answer()
+        await _show_summary(bot, chat_id, stored, cached, is_multipart)
         return
 
     summaries.start_loading(key)
@@ -222,14 +230,55 @@ async def handle_summary_toggle(
         summaries.finish_loading(key, summary)
     if summary:
         logger.info("summary done chars=%d", len(summary))
-        await _edit_quietly(message, summary, full_text_keyboard)
+        await _show_summary(bot, chat_id, stored, summary, is_multipart)
 
 
-async def _edit_quietly(message: Message, text: str, markup: InlineKeyboardMarkup) -> None:
+async def _show_summary(bot: Bot, chat_id: int, stored: StoredTranscript, summary: str, is_multipart: bool) -> None:
+    """Replace the whole transcript with the summary. The extra parts disappear until toggled back."""
+    if not await _edit_message(bot, chat_id, stored.anchor_id, summary, _summary_keyboard("full", is_multipart)):
+        return
+    for message_id in stored.message_ids[1:]:
+        await _delete_quietly(bot, chat_id, message_id)
+    stored.message_ids = [stored.anchor_id]
+
+
+async def _show_full_text(bot: Bot, summaries: SummaryStore, chat_id: int, stored: StoredTranscript) -> None:
+    chunks = stored.chunks
+    is_multipart = len(chunks) > 1
+    summary_button = _summary_keyboard("summary", is_multipart)
+    if not await _edit_message(bot, chat_id, stored.anchor_id, chunks[0], None if is_multipart else summary_button):
+        return
+    message_ids = [stored.anchor_id]
+    for index, chunk in enumerate(chunks[1:], start=1):
+        is_last = index == len(chunks) - 1
+        sent = await bot.send_message(
+            chat_id,
+            chunk,
+            message_thread_id=stored.thread_id,
+            reply_parameters=ReplyParameters(message_id=message_ids[-1], allow_sending_without_reply=True),
+            reply_markup=summary_button if is_last else None,
+        )
+        message_ids.append(sent.message_id)
+        summaries.bind(chat_id, sent.message_id, stored)
+    stored.message_ids = message_ids
+
+
+async def _edit_message(
+    bot: Bot, chat_id: int, message_id: int, text: str, markup: InlineKeyboardMarkup | None
+) -> bool:
     try:
-        await message.edit_text(text, reply_markup=markup)
+        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=markup)
     except TelegramBadRequest as error:
         logger.warning("edit failed error=%s", type(error).__name__)
+        return False
+    return True
+
+
+async def _delete_quietly(bot: Bot, chat_id: int, message_id: int) -> None:
+    try:
+        await bot.delete_message(chat_id, message_id)
+    except TelegramBadRequest as error:
+        logger.warning("delete failed error=%s", type(error).__name__)
 
 
 async def _notify_presser(bot: Bot, callback: CallbackQuery, text: str) -> None:

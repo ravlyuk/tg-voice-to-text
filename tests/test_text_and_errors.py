@@ -8,7 +8,13 @@ from voice_bot.errors import ApiError, describe_api_error
 from voice_bot.logging_setup import SecretRedactingFilter
 from voice_bot.media import groq_file_name, normalize_audio_mime
 from voice_bot.providers.gemini import extract_text
-from voice_bot.text_utils import cyrillic_ratio, is_suspiciously_english, normalize_bullets, split_for_telegram
+from voice_bot.text_utils import (
+    cyrillic_ratio,
+    format_summary,
+    is_suspiciously_english,
+    normalize_bullets,
+    split_for_telegram,
+)
 
 
 @pytest.mark.parametrize(
@@ -32,7 +38,20 @@ def test_cyrillic_ratio_counts_letters_only() -> None:
 
 
 def test_normalize_bullets() -> None:
-    assert normalize_bullets("- one\n  * two\nthree - four") == "• one\n• two\nthree - four"
+    assert normalize_bullets("- one\n  * two\n1. three\nthree - four") == "• one\n• two\n• three\nthree - four"
+
+
+def test_format_summary_reads_as_a_lead_and_points() -> None:
+    paragraph = (
+        "Людина розповідає про роботу в іншому місті і про те, як вирішила переїхати. "
+        "Зарплата там стабільна, і її це влаштовує. Квартиру доведеться оплачувати самій. "
+        "Дівчина обіцяє допомогти з косою, коли та підросте."
+    )
+    formatted = format_summary(paragraph)
+    assert formatted.startswith("Людина розповідає про роботу в іншому місті і про те, як вирішила переїхати.")
+    assert formatted.count("• ") == 3
+    wrapped = format_summary("<think>draft</think>\n```\nВижимка:\n- перше\n* друге\n```")
+    assert wrapped == "• перше\n• друге"
 
 
 def test_split_for_telegram_keeps_words() -> None:

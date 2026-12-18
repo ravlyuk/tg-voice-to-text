@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetFile, SendMessage, TelegramMethod
+from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, GetFile, SendMessage, TelegramMethod
 from aiogram.types import CallbackQuery, Chat, File, Message, Update, User, VideoNote, Voice
 
 from tests.conftest import needs_ffmpeg
@@ -27,6 +27,7 @@ class RecordingSession(BaseSession):
     def __init__(self) -> None:
         super().__init__()
         self.requests: list[TelegramMethod[Any]] = []
+        self.outgoing_ids: list[int] = []
         self.file_bytes = b"OggS" + b"\0" * 100
         self._next_id = 1000
 
@@ -37,6 +38,7 @@ class RecordingSession(BaseSession):
         self.requests.append(method)
         if isinstance(method, SendMessage):
             self._next_id += 1
+            self.outgoing_ids.append(self._next_id)
             return Message(message_id=self._next_id, date=NOW, chat=CHAT, text=method.text).as_(bot)
         if isinstance(method, EditMessageText):
             return Message(message_id=method.message_id, date=NOW, chat=CHAT, text=method.text).as_(bot)
@@ -116,6 +118,41 @@ async def test_voice_in_group_gets_single_status_replaced_by_transcript(app, tmp
     assert button.text == texts.SUMMARY_BUTTON
     assert not transcriber.seen_paths[0].exists()
     assert list(tmp_path.glob("voice-*")) == []
+
+
+async def test_long_transcript_puts_the_button_last_and_summary_replaces_everything(app) -> None:
+    bot, session, build = app
+    text = ("абвг " * 900).strip()
+    transcriber = FakeTranscriber(text)
+    dispatcher = build(transcriber)
+    await dispatcher.feed_update(bot, _voice_update())
+
+    first = session.of_type(EditMessageText)[-1]
+    assert first.reply_markup is None
+    tail = next(message for message in session.of_type(SendMessage) if message.text != texts.PROCESSING)
+    tail_id = session.outgoing_ids[-1]
+    assert tail.reply_markup.inline_keyboard[0][0].text == texts.SUMMARY_BUTTON
+    assert first.text + " " + tail.text == text
+
+    shown = Message(message_id=tail_id, date=NOW, chat=CHAT, text=tail.text)
+    data = SummaryCallback(action="summary", is_multipart=True).pack()
+    query = CallbackQuery(id="200", from_user=USER, chat_instance="c", message=shown, data=data)
+    await dispatcher.feed_update(bot, Update(update_id=200, callback_query=query))
+
+    summary = session.of_type(EditMessageText)[-1]
+    assert summary.message_id == first.message_id
+    assert summary.text == "• Плани на тиждень"
+    assert summary.reply_markup.inline_keyboard[0][0].text == texts.FULL_TEXT_BUTTON
+    assert session.of_type(DeleteMessage)[-1].message_id == tail_id
+
+    full = Message(message_id=first.message_id, date=NOW, chat=CHAT, text=summary.text)
+    restore = SummaryCallback(action="full", is_multipart=True).pack()
+    restore_query = CallbackQuery(id="201", from_user=USER, chat_instance="c", message=full, data=restore)
+    await dispatcher.feed_update(bot, Update(update_id=201, callback_query=restore_query))
+    assert session.of_type(EditMessageText)[-1].text == first.text
+    assert session.of_type(EditMessageText)[-1].reply_markup is None
+    assert session.of_type(SendMessage)[-1].text == tail.text
+    assert session.of_type(SendMessage)[-1].reply_markup.inline_keyboard[0][0].text == texts.SUMMARY_BUTTON
 
 
 async def test_short_transcript_has_no_summary_button(app) -> None:
