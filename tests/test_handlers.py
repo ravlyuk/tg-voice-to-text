@@ -17,6 +17,7 @@ from voice_bot.errors import UserFacingError
 from voice_bot.handlers import SummaryCallback, create_router
 from voice_bot.limits import DailyUsageStore, GateLimits, TranscriptionGate
 from voice_bot.summaries import SummaryStore
+from voice_bot.transcriber import ModelTranscript, render_variant
 
 CHAT = Chat(id=-100, type="supergroup", title="Group")
 USER = User(id=42, is_bot=False, first_name="Olena")
@@ -63,6 +64,9 @@ class FakeTranscriber:
         self.error = error
         self.seen_paths: list[Path] = []
         self.summary_calls = 0
+
+    async def transcribe_all(self, path: Path, mime: str, is_video: bool, on_model=None) -> list[ModelTranscript]:
+        return [ModelTranscript("whisper-large-v3", await self.transcribe(path, mime, is_video))]
 
     async def transcribe(self, path: Path, mime: str, is_video: bool) -> str:
         assert path.exists() and mime == "audio/ogg" and not is_video
@@ -116,7 +120,7 @@ async def test_voice_in_group_gets_single_status_replaced_by_transcript(app, tmp
     assert sent[0].text == texts.PROCESSING
     assert sent[0].reply_parameters.message_id == 7
     edited = session.of_type(EditMessageText)
-    assert edited[-1].text == LONG_TEXT.strip()
+    assert edited[-1].text == render_variant(ModelTranscript("whisper-large-v3", LONG_TEXT.strip()))
     button = edited[-1].reply_markup.inline_keyboard[0][0]
     assert button.text == texts.SUMMARY_BUTTON
     assert not transcriber.seen_paths[0].exists()
@@ -160,6 +164,29 @@ async def test_long_transcript_stays_in_one_message(app) -> None:
     assert [message for message in session.of_type(SendMessage) if message.text != texts.PROCESSING] == []
 
 
+async def test_each_model_arrives_as_its_own_message(app) -> None:
+    bot, session, build = app
+
+    class Several(FakeTranscriber):
+        async def transcribe_all(self, path: Path, mime: str, is_video: bool, on_model=None) -> list[ModelTranscript]:
+            assert path.exists()
+            self.seen_paths.append(path)
+            return [
+                ModelTranscript("whisper-large-v3", "перший варіант"),
+                ModelTranscript("gemini-3.5-flash", "другий варіант"),
+                ModelTranscript("gemini-3.8-flash", error="ліміт"),
+            ]
+
+    await build(Several()).feed_update(bot, _voice_update())
+    texts_sent = [message.text for message in session.of_type(EditMessageText)]
+    texts_sent += [message.text for message in session.of_type(SendMessage) if message.text != texts.PROCESSING]
+    assert texts_sent[-3:] == [
+        render_variant(ModelTranscript("whisper-large-v3", "перший варіант")),
+        render_variant(ModelTranscript("gemini-3.5-flash", "другий варіант")),
+        render_variant(ModelTranscript("gemini-3.8-flash", error="ліміт")),
+    ]
+
+
 async def test_short_transcript_has_no_summary_button(app) -> None:
     bot, session, build = app
     await build(FakeTranscriber("Коротко")).feed_update(bot, _voice_update())
@@ -171,7 +198,7 @@ async def test_errors_and_empty_speech(app) -> None:
     await build(FakeTranscriber(error=texts.QUOTA_EXHAUSTED)).feed_update(bot, _voice_update(1))
     assert session.of_type(EditMessageText)[-1].text == f"⚠️ {texts.QUOTA_EXHAUSTED}"
     await build(FakeTranscriber("")).feed_update(bot, _voice_update(2))
-    assert session.of_type(EditMessageText)[-1].text == texts.NO_SPEECH
+    assert session.of_type(EditMessageText)[-1].text == render_variant(ModelTranscript("whisper-large-v3"))
 
 
 async def test_disappearing_messages_are_ignored(app) -> None:
@@ -204,7 +231,9 @@ async def test_summary_toggle_and_repeat_press_ignored_while_loading(app) -> Non
     assert summary_edit.reply_markup.inline_keyboard[0][0].text == texts.FULL_TEXT_BUTTON
 
     await dispatcher.feed_update(bot, press("full", 102))
-    assert session.of_type(EditMessageText)[-1].text == LONG_TEXT.strip()
+    assert session.of_type(EditMessageText)[-1].text == render_variant(
+        ModelTranscript("whisper-large-v3", LONG_TEXT.strip())
+    )
     await dispatcher.feed_update(bot, press("summary", 103))
     assert session.of_type(EditMessageText)[-1].text == "• Плани на тиждень"
     assert transcriber.summary_calls == 1
@@ -233,7 +262,9 @@ async def test_round_video_audio_is_extracted_and_sent_as_voice(app, make_round_
     message = Message(message_id=11, date=NOW, chat=CHAT, from_user=USER, video_note=note)
     await build(transcriber).feed_update(bot, Update(update_id=11, message=message))
 
-    assert session.of_type(EditMessageText)[-1].text == "Текст з кружечка"
+    assert session.of_type(EditMessageText)[-1].text == render_variant(
+        ModelTranscript("whisper-large-v3", "Текст з кружечка")
+    )
     assert transcriber.seen_paths[0].suffix == ".ogg"
     assert not transcriber.seen_paths[0].exists()
 
@@ -268,4 +299,4 @@ async def test_invite_link_is_required_when_a_code_is_set(app) -> None:
     await dispatcher.feed_update(bot, text_update(5, "/start door-key"))
     assert session.of_type(SendMessage)[-1].text == texts.START
     await dispatcher.feed_update(bot, voice_update(6))
-    assert session.of_type(EditMessageText)[-1].text == "Привіт"
+    assert session.of_type(EditMessageText)[-1].text == render_variant(ModelTranscript("whisper-large-v3", "Привіт"))

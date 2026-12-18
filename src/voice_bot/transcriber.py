@@ -1,5 +1,7 @@
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,9 @@ GROQ_SPOKEN_LANGUAGE_PROMPT = "Дослівна розшифровка мово�
 GEMINI_TRANSCRIBE_MODELS = frozenset({"gemini-transcribe-1", "gemini-3.5-transcribe"})
 GEMINI_AUDIO_MODELS = ("gemini-transcribe-1", "gemini-3.5-transcribe", "gemini-3.5-flash")
 GEMINI_VIDEO_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash")
+# Temporary comparison set. gemini-3.8-flash is included on purpose so its audio quality can be judged.
+COMPARE_GEMINI_AUDIO = (*GEMINI_AUDIO_MODELS, "gemini-3.8-flash")
+COMPARE_GEMINI_VIDEO = GEMINI_VIDEO_MODELS
 GEMINI_SUMMARY_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash")
 GEMINI_LANGUAGE_CODES = ("uk", "ru", "en")
 
@@ -46,6 +51,25 @@ SUMMARY_PROMPT = (
     "Return only the summary, with no title and no commentary.\n\n"
     "Transcript:\n"
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ModelTranscript:
+    """One model's transcript of the same recording. text is empty when the model found no speech."""
+
+    model: str
+    text: str = ""
+    error: str | None = None
+
+
+def render_variant(variant: ModelTranscript) -> str:
+    if variant.error:
+        body = f"⚠️ {variant.error}"
+    elif not variant.text.strip():
+        body = texts.NO_SPEECH
+    else:
+        body = variant.text
+    return f"{variant.model}\n\n{body}"
 
 
 def build_gemini_transcription_request(model: str, file_uri: str, mime: str, is_video: bool) -> dict[str, Any]:
@@ -71,6 +95,110 @@ class Transcriber:
     @property
     def is_available(self) -> bool:
         return self._groq is not None or self._gemini is not None
+
+    async def transcribe_all(
+        self,
+        path: Path,
+        mime: str,
+        is_video: bool,
+        on_model: Callable[[str], Awaitable[None]] | None = None,
+    ) -> list[ModelTranscript]:
+        """Run every available model on the same file. One model's failure does not skip the rest."""
+        if not self.is_available:
+            raise UserFacingError(texts.UNAVAILABLE)
+        size = path.stat().st_size
+        logger.info("compare bytes=%d mime=%s video=%s", size, mime, is_video)
+        variants: list[ModelTranscript] = []
+        if self._groq is not None:
+            variants.extend(await self._groq_all(path, mime, size, on_model))
+        if self._gemini is not None:
+            models = COMPARE_GEMINI_VIDEO if is_video else COMPARE_GEMINI_AUDIO
+            variants.extend(await self._gemini_all(path, mime, is_video, size, models, on_model))
+        return variants
+
+    async def _groq_all(
+        self,
+        path: Path,
+        mime: str,
+        size: int,
+        on_model: Callable[[str], Awaitable[None]] | None,
+    ) -> list[ModelTranscript]:
+        if size > GROQ_MAX_FILE_BYTES:
+            return [ModelTranscript(model, error=texts.GROQ_FILE_TOO_BIG) for model in GROQ_TRANSCRIBE_MODELS]
+        audio = await asyncio.to_thread(path.read_bytes)
+        variants: list[ModelTranscript] = []
+        for model in GROQ_TRANSCRIBE_MODELS:
+            await _notify(on_model, model)
+            if self._cooldowns.is_cooling_down(model):
+                variants.append(ModelTranscript(model, error=texts.QUOTA_EXHAUSTED))
+                continue
+            try:
+                variants.append(ModelTranscript(model, text=await self._groq_transcribe(model, audio, mime)))
+            except ApiError as error:
+                if error.is_quota:
+                    self._cooldowns.mark_exhausted(model, error.quota_backoff_s(DEFAULT_QUOTA_BACKOFF_S))
+                logger.warning("provider=groq model=%s failed status=%s", model, error.status)
+                variants.append(ModelTranscript(model, error=describe_api_error(error)))
+            except httpx.HTTPError as error:
+                logger.warning("provider=groq model=%s failed error=%s", model, type(error).__name__)
+                variants.append(ModelTranscript(model, error=_describe_failure(error)))
+        return variants
+
+    async def _gemini_all(
+        self,
+        path: Path,
+        mime: str,
+        is_video: bool,
+        size: int,
+        models: tuple[str, ...],
+        on_model: Callable[[str], Awaitable[None]] | None,
+    ) -> list[ModelTranscript]:
+        usable = [model for model in models if not (is_video and model in GEMINI_TRANSCRIBE_MODELS)]
+        if size > GEMINI_MAX_FILE_BYTES:
+            return [ModelTranscript(model, error=texts.FILE_TOO_LARGE_100MB) for model in usable]
+        if not self._cooldowns.has_available(usable):
+            return [ModelTranscript(model, error=texts.QUOTA_EXHAUSTED) for model in usable]
+        assert self._gemini is not None
+        gemini = self._gemini
+        try:
+            await _notify(on_model, "Gemini")
+            uploaded = await gemini.upload(path, mime)
+        except ApiError as error:
+            logger.warning("provider=gemini upload failed status=%s", error.status)
+            return [ModelTranscript(model, error=describe_api_error(error)) for model in usable]
+        except httpx.HTTPError as error:
+            logger.warning("provider=gemini upload failed error=%s", type(error).__name__)
+            return [ModelTranscript(model, error=_describe_failure(error)) for model in usable]
+        try:
+            await gemini.wait_until_active(uploaded)
+            variants: list[ModelTranscript] = []
+            for model in usable:
+                await _notify(on_model, model)
+                if self._cooldowns.is_cooling_down(model):
+                    variants.append(ModelTranscript(model, error=texts.QUOTA_EXHAUSTED))
+                    continue
+                try:
+                    text = await gemini.generate(
+                        model, build_gemini_transcription_request(model, uploaded.uri, mime, is_video)
+                    )
+                    variants.append(ModelTranscript(model, text=text))
+                except ApiError as error:
+                    if error.is_quota:
+                        self._cooldowns.mark_exhausted(model, error.quota_backoff_s(DEFAULT_QUOTA_BACKOFF_S))
+                    logger.warning("provider=gemini model=%s failed status=%s", model, error.status)
+                    variants.append(ModelTranscript(model, error=describe_api_error(error)))
+                except httpx.HTTPError as error:
+                    logger.warning("provider=gemini model=%s failed error=%s", model, type(error).__name__)
+                    variants.append(ModelTranscript(model, error=_describe_failure(error)))
+            return variants
+        except ApiError as error:
+            logger.warning("provider=gemini prepare failed status=%s", error.status)
+            return [ModelTranscript(model, error=describe_api_error(error)) for model in usable]
+        except httpx.HTTPError as error:
+            logger.warning("provider=gemini prepare failed error=%s", type(error).__name__)
+            return [ModelTranscript(model, error=_describe_failure(error)) for model in usable]
+        finally:
+            await gemini.delete_quietly(uploaded.name)
 
     async def transcribe(self, path: Path, mime: str, is_video: bool) -> str:
         """Return the verbatim transcript ("" when there is no speech) or raise UserFacingError."""
@@ -216,6 +344,11 @@ def _finalize_summary(raw: str) -> str:
     if not summary:
         raise UserFacingError(texts.SUMMARY_EMPTY)
     return summary
+
+
+async def _notify(on_model: Callable[[str], Awaitable[None]] | None, model: str) -> None:
+    if on_model is not None:
+        await on_model(model)
 
 
 def _describe_failure(error: Exception) -> str:
