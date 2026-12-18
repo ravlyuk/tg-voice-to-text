@@ -1,5 +1,8 @@
+import html
 import re
 import unicodedata
+
+TELEGRAM_TEXT_LIMIT = 4096
 
 MIN_LETTERS_FOR_LANGUAGE_CHECK = 12
 MOSTLY_LATIN_RATIO = 0.8
@@ -58,7 +61,12 @@ def format_summary(text: str) -> str:
     return lead + "\n" + "\n".join(f"• {point}" for point in points[:6])
 
 
-def split_for_telegram(text: str, limit: int = 4096) -> list[str]:
+def rich_html(text: str) -> str:
+    """Plain transcript as rich-message HTML, which can hold the whole voice note in one bubble."""
+    return html.escape(text).replace("\n", "<br>")
+
+
+def split_for_telegram(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
     """Split text into message-sized chunks, preferring line and word boundaries."""
     chunks: list[str] = []
     remaining = text.strip()

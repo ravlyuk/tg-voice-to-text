@@ -13,6 +13,7 @@ from aiogram.types import (
     EphemeralMessageParameters,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputRichMessage,
     Message,
     ReplyParameters,
 )
@@ -22,7 +23,7 @@ from voice_bot.errors import UserFacingError
 from voice_bot.limits import Rejected, TranscriptionGate
 from voice_bot.media import VIDEO_MP4, ExtractionStatus, extract_audio, normalize_audio_mime
 from voice_bot.summaries import StoredTranscript, SummaryStore, can_summarize
-from voice_bot.text_utils import split_for_telegram
+from voice_bot.text_utils import TELEGRAM_TEXT_LIMIT, rich_html, split_for_telegram
 from voice_bot.transcriber import Transcriber
 
 logger = logging.getLogger(__name__)
@@ -142,27 +143,42 @@ async def _deliver_transcript(bot: Bot, status: Message, transcript: str, summar
     if not transcript.strip():
         await _show(status, texts.NO_SPEECH)
         return
-    chunks = split_for_telegram(transcript)
     wants_summary = can_summarize(transcript)
-    shown = status
-    message_ids: list[int] = []
-    for index, chunk in enumerate(chunks):
-        is_last = index == len(chunks) - 1
-        markup = _summary_keyboard("summary", len(chunks) > 1) if wants_summary and is_last else None
-        if index == 0:
-            shown = await _show(status, chunk, markup)
-        else:
-            shown = await bot.send_message(
-                shown.chat.id,
-                chunk,
-                message_thread_id=shown.message_thread_id if shown.is_topic_message else None,
-                reply_parameters=ReplyParameters(message_id=shown.message_id, allow_sending_without_reply=True),
-                reply_markup=markup,
-            )
-        message_ids.append(shown.message_id)
+    markup = _summary_keyboard("summary", False) if wants_summary else None
+    if len(transcript) <= TELEGRAM_TEXT_LIMIT:
+        shown = await _show(status, transcript, markup)
+        chunks, message_ids = [transcript], [shown.message_id]
+    else:
+        shown, chunks, message_ids = await _show_long_transcript(bot, status, transcript, markup)
     if wants_summary:
         thread_id = shown.message_thread_id if shown.is_topic_message else None
         summaries.remember_transcript(shown.chat.id, message_ids, transcript, chunks, thread_id)
+
+
+async def _show_long_transcript(
+    bot: Bot, status: Message, transcript: str, markup: InlineKeyboardMarkup | None
+) -> tuple[Message, list[str], list[int]]:
+    """One bubble for the whole transcript. Plain messages stop at 4096 characters, rich messages do not."""
+    try:
+        edited = await status.edit_text(rich_message=InputRichMessage(html=rich_html(transcript)), reply_markup=markup)
+        shown = edited if isinstance(edited, Message) else status
+        return shown, [transcript], [shown.message_id]
+    except TelegramBadRequest as error:
+        logger.warning("rich transcript failed error=%s", type(error).__name__)
+    chunks = split_for_telegram(transcript)
+    shown = await _show(status, chunks[0], markup if len(chunks) == 1 else None)
+    message_ids = [shown.message_id]
+    for index, chunk in enumerate(chunks[1:], start=1):
+        is_last = index == len(chunks) - 1
+        shown = await bot.send_message(
+            shown.chat.id,
+            chunk,
+            message_thread_id=shown.message_thread_id if shown.is_topic_message else None,
+            reply_parameters=ReplyParameters(message_id=shown.message_id, allow_sending_without_reply=True),
+            reply_markup=markup if is_last else None,
+        )
+        message_ids.append(shown.message_id)
+    return shown, chunks, message_ids
 
 
 async def _show(status: Message, text: str, markup: InlineKeyboardMarkup | None = None) -> Message:
@@ -246,7 +262,10 @@ async def _show_full_text(bot: Bot, summaries: SummaryStore, chat_id: int, store
     chunks = stored.chunks
     is_multipart = len(chunks) > 1
     summary_button = _summary_keyboard("summary", is_multipart)
-    if not await _edit_message(bot, chat_id, stored.anchor_id, chunks[0], None if is_multipart else summary_button):
+    first_markup = None if is_multipart else summary_button
+    if not await _edit_message(
+        bot, chat_id, stored.anchor_id, chunks[0], first_markup, rich=len(chunks[0]) > TELEGRAM_TEXT_LIMIT
+    ):
         return
     message_ids = [stored.anchor_id]
     for index, chunk in enumerate(chunks[1:], start=1):
@@ -264,10 +283,17 @@ async def _show_full_text(bot: Bot, summaries: SummaryStore, chat_id: int, store
 
 
 async def _edit_message(
-    bot: Bot, chat_id: int, message_id: int, text: str, markup: InlineKeyboardMarkup | None
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    markup: InlineKeyboardMarkup | None,
+    *,
+    rich: bool = False,
 ) -> bool:
+    content: dict[str, object] = {"rich_message": InputRichMessage(html=rich_html(text))} if rich else {"text": text}
     try:
-        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=markup)
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, reply_markup=markup, **content)
     except TelegramBadRequest as error:
         logger.warning("edit failed error=%s", type(error).__name__)
         return False

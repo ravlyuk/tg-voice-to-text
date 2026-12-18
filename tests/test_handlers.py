@@ -120,39 +120,41 @@ async def test_voice_in_group_gets_single_status_replaced_by_transcript(app, tmp
     assert list(tmp_path.glob("voice-*")) == []
 
 
-async def test_long_transcript_puts_the_button_last_and_summary_replaces_everything(app) -> None:
+async def test_long_transcript_stays_in_one_message(app) -> None:
     bot, session, build = app
-    text = ("абвг " * 900).strip()
+    text = ("абвг " * 900).strip() + "\n<кінець>"
     transcriber = FakeTranscriber(text)
     dispatcher = build(transcriber)
     await dispatcher.feed_update(bot, _voice_update())
 
-    first = session.of_type(EditMessageText)[-1]
-    assert first.reply_markup is None
-    tail = next(message for message in session.of_type(SendMessage) if message.text != texts.PROCESSING)
-    tail_id = session.outgoing_ids[-1]
-    assert tail.reply_markup.inline_keyboard[0][0].text == texts.SUMMARY_BUTTON
-    assert first.text + " " + tail.text == text
+    assert [message for message in session.of_type(SendMessage) if message.text != texts.PROCESSING] == []
+    edited = session.of_type(EditMessageText)[-1]
+    assert edited.text is None
+    assert edited.rich_message is not None and edited.rich_message.html is not None
+    assert "абвг" in edited.rich_message.html
+    assert "&lt;кінець&gt;" in edited.rich_message.html
+    assert "<br>" in edited.rich_message.html
+    assert edited.reply_markup.inline_keyboard[0][0].text == texts.SUMMARY_BUTTON
 
-    shown = Message(message_id=tail_id, date=NOW, chat=CHAT, text=tail.text)
-    data = SummaryCallback(action="summary", is_multipart=True).pack()
+    shown = Message(message_id=edited.message_id, date=NOW, chat=CHAT, text="x")
+    data = SummaryCallback(action="summary").pack()
     query = CallbackQuery(id="200", from_user=USER, chat_instance="c", message=shown, data=data)
     await dispatcher.feed_update(bot, Update(update_id=200, callback_query=query))
 
     summary = session.of_type(EditMessageText)[-1]
-    assert summary.message_id == first.message_id
+    assert summary.message_id == edited.message_id
     assert summary.text == "• Плани на тиждень"
     assert summary.reply_markup.inline_keyboard[0][0].text == texts.FULL_TEXT_BUTTON
-    assert session.of_type(DeleteMessage)[-1].message_id == tail_id
+    assert session.of_type(DeleteMessage) == []
 
-    full = Message(message_id=first.message_id, date=NOW, chat=CHAT, text=summary.text)
-    restore = SummaryCallback(action="full", is_multipart=True).pack()
+    full = Message(message_id=edited.message_id, date=NOW, chat=CHAT, text=summary.text)
+    restore = SummaryCallback(action="full").pack()
     restore_query = CallbackQuery(id="201", from_user=USER, chat_instance="c", message=full, data=restore)
     await dispatcher.feed_update(bot, Update(update_id=201, callback_query=restore_query))
-    assert session.of_type(EditMessageText)[-1].text == first.text
-    assert session.of_type(EditMessageText)[-1].reply_markup is None
-    assert session.of_type(SendMessage)[-1].text == tail.text
-    assert session.of_type(SendMessage)[-1].reply_markup.inline_keyboard[0][0].text == texts.SUMMARY_BUTTON
+    restored = session.of_type(EditMessageText)[-1]
+    assert restored.rich_message is not None and "абвг" in (restored.rich_message.html or "")
+    assert restored.reply_markup.inline_keyboard[0][0].text == texts.SUMMARY_BUTTON
+    assert [message for message in session.of_type(SendMessage) if message.text != texts.PROCESSING] == []
 
 
 async def test_short_transcript_has_no_summary_button(app) -> None:
