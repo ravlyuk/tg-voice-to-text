@@ -6,7 +6,7 @@ from typing import Literal
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, ContentType
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
     CallbackQuery,
@@ -19,6 +19,7 @@ from aiogram.types import (
 )
 
 from voice_bot import texts
+from voice_bot.access import AccessList
 from voice_bot.errors import UserFacingError
 from voice_bot.limits import Rejected, TranscriptionGate
 from voice_bot.media import VIDEO_MP4, ExtractionStatus, extract_audio, normalize_audio_mime
@@ -55,7 +56,14 @@ def _requester_id(message: Message) -> int:
     return message.chat.id
 
 
-async def handle_start(message: Message) -> None:
+async def handle_start(message: Message, command: CommandObject, access: AccessList) -> None:
+    if access.is_restricted:
+        user_id = _requester_id(message)
+        if access.code_matches((command.args or "").strip()):
+            await access.grant(user_id)
+        elif not await access.is_allowed(user_id):
+            await message.answer(texts.NO_ACCESS)
+            return
     await message.answer(texts.START)
 
 
@@ -66,8 +74,11 @@ async def handle_voice(
     gate: TranscriptionGate,
     summaries: SummaryStore,
     temp_dir: Path | None,
+    access: AccessList,
 ) -> None:
     if _is_disappearing(message):
+        return
+    if await _refuse_if_locked(message, access):
         return
     if not transcriber.is_available:
         await message.reply(texts.UNAVAILABLE)
@@ -197,10 +208,14 @@ async def handle_summary_toggle(
     bot: Bot,
     transcriber: Transcriber,
     summaries: SummaryStore,
+    access: AccessList,
 ) -> None:
     message = callback.message
     if not isinstance(message, Message):
         await callback.answer(texts.SUMMARY_UNAVAILABLE, show_alert=True)
+        return
+    if callback.from_user is None or not await access.is_allowed(callback.from_user.id):
+        await callback.answer(texts.NO_ACCESS, show_alert=True)
         return
     chat_id = message.chat.id
     stored = summaries.transcript(chat_id, message.message_id)
@@ -335,10 +350,21 @@ USER_CONTENT_TYPES = frozenset(
 )
 
 
-async def handle_other_private(message: Message) -> None:
+async def handle_other_private(message: Message, access: AccessList) -> None:
     if _is_disappearing(message):
         return
+    if await _refuse_if_locked(message, access):
+        return
     await message.answer(texts.UNSUPPORTED_MEDIA)
+
+
+async def _refuse_if_locked(message: Message, access: AccessList) -> bool:
+    """True when the sender is not invited. In a group the bot stays quiet instead of replying."""
+    if await access.is_allowed(_requester_id(message)):
+        return False
+    if message.chat.type == ChatType.PRIVATE:
+        await message.answer(texts.NO_ACCESS)
+    return True
 
 
 def create_router() -> Router:

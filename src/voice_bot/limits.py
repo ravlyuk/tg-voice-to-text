@@ -45,6 +45,10 @@ class DailyUsageStore:
             self._db = None
 
     @property
+    def connection(self) -> aiosqlite.Connection:
+        return self._connection
+
+    @property
     def _connection(self) -> aiosqlite.Connection:
         if self._db is None:
             raise RuntimeError("DailyUsageStore is not open")

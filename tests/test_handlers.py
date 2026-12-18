@@ -12,6 +12,7 @@ from aiogram.types import CallbackQuery, Chat, File, Message, Update, User, Vide
 
 from tests.conftest import needs_ffmpeg
 from voice_bot import texts
+from voice_bot.access import AccessList
 from voice_bot.errors import UserFacingError
 from voice_bot.handlers import SummaryCallback, create_router
 from voice_bot.limits import DailyUsageStore, GateLimits, TranscriptionGate
@@ -80,15 +81,17 @@ class FakeTranscriber:
 async def app(tmp_path: Path):
     store = DailyUsageStore(tmp_path / "usage.sqlite3")
     await store.open()
+    await AccessList(store.connection, "").setup()
     session = RecordingSession()
     bot = Bot("123:TEST", session=session)
 
-    def build(transcriber: FakeTranscriber) -> Dispatcher:
+    def build(transcriber: FakeTranscriber, *, code: str = "") -> Dispatcher:
         dispatcher = Dispatcher(
             transcriber=transcriber,
             gate=TranscriptionGate(store, GateLimits()),
             summaries=SummaryStore(),
             temp_dir=tmp_path,
+            access=AccessList(store.connection, code),
         )
         dispatcher.include_router(create_router())
         return dispatcher
@@ -233,3 +236,36 @@ async def test_round_video_audio_is_extracted_and_sent_as_voice(app, make_round_
     assert session.of_type(EditMessageText)[-1].text == "Текст з кружечка"
     assert transcriber.seen_paths[0].suffix == ".ogg"
     assert not transcriber.seen_paths[0].exists()
+
+
+async def test_invite_link_is_required_when_a_code_is_set(app) -> None:
+    bot, session, build = app
+    transcriber = FakeTranscriber("Привіт")
+    dispatcher = build(transcriber, code="door-key")
+    private = Chat(id=USER.id, type="private")
+
+    def text_update(update_id: int, text: str) -> Update:
+        message = Message(message_id=update_id, date=NOW, chat=private, from_user=USER, text=text)
+        return Update(update_id=update_id, message=message)
+
+    def voice_update(update_id: int) -> Update:
+        voice = Voice(file_id="voice-file", file_unique_id="v", duration=3, mime_type="audio/ogg", file_size=1000)
+        message = Message(message_id=update_id, date=NOW, chat=private, from_user=USER, voice=voice)
+        return Update(update_id=update_id, message=message)
+
+    await dispatcher.feed_update(bot, text_update(1, "/start"))
+    assert session.of_type(SendMessage)[-1].text == texts.NO_ACCESS
+    await dispatcher.feed_update(bot, voice_update(2))
+    assert session.of_type(SendMessage)[-1].text == texts.NO_ACCESS
+    assert transcriber.seen_paths == []
+
+    sent = len(session.of_type(SendMessage))
+    await dispatcher.feed_update(bot, _voice_update(3))
+    assert len(session.of_type(SendMessage)) == sent
+
+    await dispatcher.feed_update(bot, text_update(4, "/start wrong"))
+    assert session.of_type(SendMessage)[-1].text == texts.NO_ACCESS
+    await dispatcher.feed_update(bot, text_update(5, "/start door-key"))
+    assert session.of_type(SendMessage)[-1].text == texts.START
+    await dispatcher.feed_update(bot, voice_update(6))
+    assert session.of_type(EditMessageText)[-1].text == "Привіт"
