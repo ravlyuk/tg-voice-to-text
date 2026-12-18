@@ -98,15 +98,50 @@ async def handle_voice(
         await _show(status, rejection.message)
         return
 
+    origin_id = status.reply_to_message.message_id if status.reply_to_message else status.message_id
+    thread_id = status.message_thread_id if status.is_topic_message else None
+    progress = status
+    holds_result = False
+    streamed = False
+
     async def show_model(model: str) -> None:
+        nonlocal progress, holds_result
+        label = f"⏳ {model}"
+        if holds_result:
+            progress = await bot.send_message(
+                status.chat.id,
+                label,
+                message_thread_id=thread_id,
+                reply_parameters=ReplyParameters(message_id=origin_id, allow_sending_without_reply=True),
+            )
+            holds_result = False
+            return
         try:
-            await status.edit_text(f"⏳ {model}")
+            await progress.edit_text(label)
         except TelegramBadRequest as error:
             logger.debug("progress edit failed error=%s", type(error).__name__)
 
+    async def on_variant(variant: ModelTranscript) -> None:
+        nonlocal holds_result, streamed
+        streamed = True
+        visible = render_variant(variant)
+        shown = await _publish(
+            bot,
+            progress,
+            visible,
+            _variant_markup(variant),
+            edit=not holds_result,
+            reply_to=origin_id,
+            thread_id=thread_id,
+        )
+        speech = variant.text.strip()
+        if not variant.error and speech and can_summarize(speech):
+            summaries.remember_transcript(shown.chat.id, [shown.message_id], speech, [visible], thread_id)
+        holds_result = True
+
     async with admission:
         try:
-            variants = await _transcribe(bot, message, temp_dir, transcriber, show_model)
+            variants = await _transcribe(bot, message, temp_dir, transcriber, show_model, on_variant)
         except UserFacingError as error:
             await admission.refund()
             await _show(status, f"⚠️ {error.message}")
@@ -117,10 +152,22 @@ async def handle_voice(
             await _show(status, f"⚠️ {texts.GENERIC_ERROR.format(provider='AI', message=type(error).__name__)}")
             return
 
+    if streamed:
+        return
     if variants is None:
         await _show(status, texts.NO_SPEECH)
         return
+    if not variants:
+        await _show(status, texts.UNAVAILABLE)
+        return
     await _deliver_variants(bot, status, variants, summaries)
+
+
+def _variant_markup(variant: ModelTranscript) -> InlineKeyboardMarkup | None:
+    speech = variant.text.strip()
+    if variant.error or not speech or not can_summarize(speech):
+        return None
+    return _summary_keyboard("summary", False)
 
 
 async def _transcribe(
@@ -129,6 +176,7 @@ async def _transcribe(
     temp_dir: Path | None,
     transcriber: Transcriber,
     on_model: Callable[[str], Awaitable[None]],
+    on_variant: Callable[[ModelTranscript], Awaitable[None]],
 ) -> list[ModelTranscript] | None:
     """Download into a private temp dir that is removed (with any extracted track) before returning."""
     is_video = message.video_note is not None
@@ -140,14 +188,18 @@ async def _transcribe(
         if not is_video:
             assert message.voice is not None
             mime = normalize_audio_mime(message.voice.mime_type)
-            return await transcriber.transcribe_all(source, mime, is_video=False, on_model=on_model)
+            return await transcriber.transcribe_all(
+                source, mime, is_video=False, on_model=on_model, on_variant=on_variant
+            )
 
         extraction = await extract_audio(source)
         if extraction.status is ExtractionStatus.NO_AUDIO:
             return None
         if extraction.status is ExtractionStatus.OK and extraction.path and extraction.mime:
-            return await transcriber.transcribe_all(extraction.path, extraction.mime, False, on_model)
-        return await transcriber.transcribe_all(source, VIDEO_MP4, True, on_model)
+            return await transcriber.transcribe_all(
+                extraction.path, extraction.mime, False, on_model=on_model, on_variant=on_variant
+            )
+        return await transcriber.transcribe_all(source, VIDEO_MP4, True, on_model=on_model, on_variant=on_variant)
 
 
 async def _download(bot: Bot, file_id: str, destination: Path) -> None:

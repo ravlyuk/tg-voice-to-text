@@ -13,7 +13,7 @@ from voice_bot.providers.groq import GROQ_BASE_URL, GroqClient
 from voice_bot.transcriber import (
     COMPARE_GEMINI_AUDIO,
     COMPARE_GEMINI_VIDEO,
-    GROQ_TRANSCRIBE_MODELS,
+    ModelTranscript,
     Transcriber,
     build_gemini_transcription_request,
 )
@@ -185,6 +185,13 @@ def test_video_is_never_sent_to_transcribe_models() -> None:
         build_gemini_transcription_request("gemini-transcribe-1", "uri", "video/mp4", is_video=True)
 
 
+def test_gemini_38_flash_transcribes_with_low_thinking() -> None:
+    request = build_gemini_transcription_request("gemini-3.8-flash", "uri", "audio/ogg", is_video=False)
+    assert request["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
+    earlier = build_gemini_transcription_request("gemini-3.5-flash", "uri", "audio/ogg", is_video=False)
+    assert "generationConfig" not in earlier
+
+
 async def test_large_file_without_gemini(tmp_path: Path) -> None:
     big = tmp_path / "big.ogg"
     with big.open("wb") as stream:
@@ -230,37 +237,48 @@ async def test_summary_groq_then_gemini_with_bullets() -> None:
 
 
 @respx.mock
-async def test_compare_runs_every_model_and_keeps_going_after_a_failure(audio_file: Path) -> None:
-    respx.post(f"{GROQ_BASE_URL}/audio/transcriptions").mock(
-        side_effect=[
-            httpx.Response(429, json={"error": {"message": "rate limit"}}),
-            httpx.Response(200, json={"text": "Друга модель", "language": "uk"}),
-        ]
+async def test_compare_runs_every_gemini_model_and_skips_whisper(audio_file: Path) -> None:
+    whisper = respx.post(f"{GROQ_BASE_URL}/audio/transcriptions").respond(
+        200, json={"text": "Це не має піти", "language": "uk"}
     )
     delete = _mock_gemini_files(respx.mock)
-    for model in COMPARE_GEMINI_AUDIO:
-        respx.post(f"{GEMINI_BASE_URL}/v1beta/models/{model}:generateContent").respond(
+    routes = {
+        model: respx.post(f"{GEMINI_BASE_URL}/v1beta/models/{model}:generateContent").respond(
             200, json=_gemini_text(f"текст {model}")
         )
+        for model in COMPARE_GEMINI_AUDIO
+    }
+    seen: list[str] = []
+
+    async def on_variant(variant: ModelTranscript) -> None:
+        seen.append(variant.model)
+
     async with httpx.AsyncClient() as http:
-        variants = await _transcriber(http).transcribe_all(audio_file, "audio/ogg", is_video=False)
-    assert [variant.model for variant in variants] == [*GROQ_TRANSCRIBE_MODELS, *COMPARE_GEMINI_AUDIO]
-    assert variants[0].error == texts.QUOTA_EXHAUSTED
-    assert variants[1].text == "Друга модель"
-    assert [variant.text for variant in variants[2:]] == [f"текст {model}" for model in COMPARE_GEMINI_AUDIO]
+        variants = await _transcriber(http).transcribe_all(
+            audio_file, "audio/ogg", is_video=False, on_variant=on_variant
+        )
+    assert [variant.model for variant in variants] == list(COMPARE_GEMINI_AUDIO)
+    assert [variant.text for variant in variants] == [f"текст {model}" for model in COMPARE_GEMINI_AUDIO]
+    assert seen == list(COMPARE_GEMINI_AUDIO)
+    assert not whisper.called
     assert delete.called
+    slow = json.loads(routes["gemini-3.8-flash"].calls.last.request.content)
+    assert slow["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
 
 
 @respx.mock
 async def test_compare_does_not_send_video_to_audio_transcribe_models(tmp_path: Path) -> None:
     video = tmp_path / "round.mp4"
     video.write_bytes(b"\0" * 50)
-    respx.post(f"{GROQ_BASE_URL}/audio/transcriptions").respond(200, json={"text": "Текст із відео", "language": "uk"})
+    whisper = respx.post(f"{GROQ_BASE_URL}/audio/transcriptions").respond(
+        200, json={"text": "Текст із відео", "language": "uk"}
+    )
     _mock_gemini_files(respx.mock)
     for model in COMPARE_GEMINI_VIDEO:
         respx.post(f"{GEMINI_BASE_URL}/v1beta/models/{model}:generateContent").respond(200, json=_gemini_text(model))
     blocked = respx.post(url__regex=r".*gemini-transcribe.*generateContent$")
     async with httpx.AsyncClient() as http:
         variants = await _transcriber(http).transcribe_all(video, "video/mp4", is_video=True)
-    assert [variant.model for variant in variants] == [*GROQ_TRANSCRIBE_MODELS, *COMPARE_GEMINI_VIDEO]
+    assert [variant.model for variant in variants] == list(COMPARE_GEMINI_VIDEO)
     assert not blocked.called
+    assert not whisper.called

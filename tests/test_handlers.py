@@ -65,7 +65,9 @@ class FakeTranscriber:
         self.seen_paths: list[Path] = []
         self.summary_calls = 0
 
-    async def transcribe_all(self, path: Path, mime: str, is_video: bool, on_model=None) -> list[ModelTranscript]:
+    async def transcribe_all(
+        self, path: Path, mime: str, is_video: bool, on_model=None, on_variant=None
+    ) -> list[ModelTranscript]:
         return [ModelTranscript("whisper-large-v3", await self.transcribe(path, mime, is_video))]
 
     async def transcribe(self, path: Path, mime: str, is_video: bool) -> str:
@@ -168,7 +170,9 @@ async def test_each_model_arrives_as_its_own_message(app) -> None:
     bot, session, build = app
 
     class Several(FakeTranscriber):
-        async def transcribe_all(self, path: Path, mime: str, is_video: bool, on_model=None) -> list[ModelTranscript]:
+        async def transcribe_all(
+            self, path: Path, mime: str, is_video: bool, on_model=None, on_variant=None
+        ) -> list[ModelTranscript]:
             assert path.exists()
             self.seen_paths.append(path)
             return [
@@ -185,6 +189,30 @@ async def test_each_model_arrives_as_its_own_message(app) -> None:
         render_variant(ModelTranscript("gemini-3.5-flash", "другий варіант")),
         render_variant(ModelTranscript("gemini-3.8-flash", error="ліміт")),
     ]
+
+
+async def test_finished_model_stays_while_the_next_one_runs(app) -> None:
+    bot, session, build = app
+
+    class Streaming(FakeTranscriber):
+        async def transcribe_all(
+            self, path: Path, mime: str, is_video: bool, on_model=None, on_variant=None
+        ) -> list[ModelTranscript]:
+            await on_model("gemini-transcribe-1")
+            await on_variant(ModelTranscript("gemini-transcribe-1", "перший варіант"))
+            await on_model("gemini-3.8-flash")
+            await on_variant(ModelTranscript("gemini-3.8-flash", "другий варіант"))
+            return []
+
+    await build(Streaming()).feed_update(bot, _voice_update())
+    edits = session.of_type(EditMessageText)
+    sends = session.of_type(SendMessage)
+    first = render_variant(ModelTranscript("gemini-transcribe-1", "перший варіант"))
+    second = render_variant(ModelTranscript("gemini-3.8-flash", "другий варіант"))
+    assert [item.text for item in edits] == ["⏳ gemini-transcribe-1", first, second]
+    assert [item.text for item in sends] == [texts.PROCESSING, "⏳ gemini-3.8-flash"]
+    assert edits[0].message_id == edits[1].message_id == session.outgoing_ids[0]
+    assert edits[2].message_id == session.outgoing_ids[1]
 
 
 async def test_short_transcript_has_no_summary_button(app) -> None:
