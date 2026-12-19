@@ -1,4 +1,6 @@
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ GEMINI_AUDIO_MODELS = ("gemini-transcribe-1", "gemini-3.5-transcribe", "gemini-3
 GEMINI_VIDEO_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash")
 GEMINI_SUMMARY_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash")
 GEMINI_LANGUAGE_CODES = ("uk", "ru", "en")
+SUMMARY_TIMEOUT_S = 45
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,20 +130,40 @@ class Transcriber:
         finally:
             await gemini.delete_quietly(uploaded.name)
 
-    async def summarize_each(self, transcript: str) -> list[ProviderSummary]:
-        """One summary per provider, so Groq and Gemini can be compared on the same text."""
+    async def summarize_each(
+        self,
+        transcript: str,
+        on_summary: Callable[[ProviderSummary], Awaitable[None]] | None = None,
+    ) -> list[ProviderSummary]:
+        """One summary per provider. on_summary fires as soon as that provider finishes."""
         if not self.is_available:
             raise UserFacingError(texts.UNAVAILABLE)
         prompt = SUMMARY_PROMPT + transcript
-        results: list[ProviderSummary] = []
+
+        async def run(summary: Awaitable[ProviderSummary]) -> ProviderSummary:
+            item = await summary
+            if on_summary is not None:
+                await on_summary(item)
+            return item
+
+        jobs: list[Awaitable[ProviderSummary]] = []
         if self._groq is not None:
-            results.append(await self._groq_summary(prompt))
+            jobs.append(run(self._with_timeout(self._groq_summary(prompt), GROQ_SUMMARY_MODELS[0])))
         if self._gemini is not None:
-            results.append(await self._gemini_summary(prompt))
+            jobs.append(run(self._with_timeout(self._gemini_summary(prompt), "Gemini")))
+        results = list(await asyncio.gather(*jobs))
         if not results or all(item.error for item in results):
             error = next((item.error for item in results if item.error), texts.SUMMARY_EMPTY)
             raise UserFacingError(error)
         return results
+
+    async def _with_timeout(self, summary: Awaitable[ProviderSummary], label: str) -> ProviderSummary:
+        try:
+            async with asyncio.timeout(SUMMARY_TIMEOUT_S):
+                return await summary
+        except TimeoutError:
+            logger.warning("summary provider=%s timed out", label)
+            return ProviderSummary(label, error=texts.SERVICE_TIMEOUT)
 
     async def _groq_summary(self, prompt: str) -> ProviderSummary:
         label = GROQ_SUMMARY_MODELS[0]

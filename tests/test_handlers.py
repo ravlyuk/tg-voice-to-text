@@ -71,15 +71,19 @@ class FakeTranscriber:
             raise UserFacingError(self.error)
         return self.text
 
-    async def summarize_each(self, transcript: str) -> list:
+    async def summarize_each(self, transcript: str, on_summary=None) -> list:
         from voice_bot.transcriber import ProviderSummary
 
         self.summary_calls += 1
         await asyncio.sleep(0.01)
-        return [
+        items = [
             ProviderSummary("openai/gpt-oss-120b", "• Плани на тиждень"),
             ProviderSummary("gemini-3.5-flash", "• Інший план"),
         ]
+        if on_summary is not None:
+            for item in items:
+                await on_summary(item)
+        return items
 
 
 @pytest.fixture

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import tempfile
 from pathlib import Path
@@ -25,7 +26,7 @@ from voice_bot.limits import Rejected, TranscriptionGate
 from voice_bot.media import VIDEO_MP4, ExtractionStatus, extract_audio, normalize_audio_mime
 from voice_bot.summaries import StoredTranscript, SummaryStore, can_summarize
 from voice_bot.text_utils import TELEGRAM_TEXT_LIMIT, rich_html, split_for_telegram
-from voice_bot.transcriber import Transcriber, render_summary
+from voice_bot.transcriber import ProviderSummary, Transcriber, render_summary
 
 logger = logging.getLogger(__name__)
 
@@ -250,19 +251,46 @@ async def handle_summary_toggle(
 
     summaries.start_loading(key)
     await callback.answer(texts.SUMMARY_LOADING)
-    rendered: list[str] | None = None
+    rendered: list[str] = []
+    shown = False
+    lock = asyncio.Lock()
+
+    async def on_summary(item: ProviderSummary) -> None:
+        nonlocal shown
+        text = render_summary(item)
+        async with lock:
+            rendered.append(text)
+            if not shown:
+                shown = await _edit_message(
+                    bot, chat_id, stored.anchor_id, text, _summary_keyboard("full", is_multipart)
+                )
+                if shown:
+                    for message_id in stored.message_ids[1:]:
+                        await _delete_quietly(bot, chat_id, message_id)
+                    stored.message_ids = [stored.anchor_id]
+                return
+            sent = await bot.send_message(
+                chat_id,
+                text,
+                message_thread_id=stored.thread_id,
+                reply_parameters=ReplyParameters(message_id=stored.anchor_id, allow_sending_without_reply=True),
+            )
+            stored.message_ids.append(sent.message_id)
+            summaries.bind(chat_id, sent.message_id, stored)
+
     try:
-        rendered = [render_summary(item) for item in await transcriber.summarize_each(stored.full_text)]
+        await transcriber.summarize_each(stored.full_text, on_summary)
     except UserFacingError as error:
-        await _notify_presser(bot, callback, f"⚠️ {error.message}")
+        if not shown:
+            await _notify_presser(bot, callback, f"⚠️ {error.message}")
     except Exception as error:
         logger.exception("summary crashed error=%s", type(error).__name__)
-        await _notify_presser(bot, callback, texts.SUMMARY_EMPTY)
+        if not shown:
+            await _notify_presser(bot, callback, texts.SUMMARY_EMPTY)
     finally:
-        summaries.finish_loading(key, rendered)
-    if rendered:
+        summaries.finish_loading(key, rendered or None)
+    if shown:
         logger.info("summary done variants=%d", len(rendered))
-        await _show_summaries(bot, summaries, chat_id, stored, rendered, is_multipart)
 
 
 async def _show_summaries(
