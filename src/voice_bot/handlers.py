@@ -25,7 +25,7 @@ from voice_bot.limits import Rejected, TranscriptionGate
 from voice_bot.media import VIDEO_MP4, ExtractionStatus, extract_audio, normalize_audio_mime
 from voice_bot.summaries import StoredTranscript, SummaryStore, can_summarize
 from voice_bot.text_utils import TELEGRAM_TEXT_LIMIT, rich_html, split_for_telegram
-from voice_bot.transcriber import Transcriber
+from voice_bot.transcriber import Transcriber, render_summary
 
 logger = logging.getLogger(__name__)
 
@@ -245,36 +245,58 @@ async def handle_summary_toggle(
     cached = summaries.summary(key)
     if cached is not None:
         await callback.answer()
-        await _show_summary(bot, chat_id, stored, cached, is_multipart)
+        await _show_summaries(bot, summaries, chat_id, stored, cached, is_multipart)
         return
 
     summaries.start_loading(key)
     await callback.answer(texts.SUMMARY_LOADING)
-    summary: str | None = None
+    rendered: list[str] | None = None
     try:
-        summary = await transcriber.summarize(stored.full_text)
+        rendered = [render_summary(item) for item in await transcriber.summarize_each(stored.full_text)]
     except UserFacingError as error:
         await _notify_presser(bot, callback, f"⚠️ {error.message}")
     except Exception as error:
         logger.exception("summary crashed error=%s", type(error).__name__)
         await _notify_presser(bot, callback, texts.SUMMARY_EMPTY)
     finally:
-        summaries.finish_loading(key, summary)
-    if summary:
-        logger.info("summary done chars=%d", len(summary))
-        await _show_summary(bot, chat_id, stored, summary, is_multipart)
+        summaries.finish_loading(key, rendered)
+    if rendered:
+        logger.info("summary done variants=%d", len(rendered))
+        await _show_summaries(bot, summaries, chat_id, stored, rendered, is_multipart)
 
 
-async def _show_summary(bot: Bot, chat_id: int, stored: StoredTranscript, summary: str, is_multipart: bool) -> None:
-    """Replace the whole transcript with the summary. The extra parts disappear until toggled back."""
-    if not await _edit_message(bot, chat_id, stored.anchor_id, summary, _summary_keyboard("full", is_multipart)):
+async def _show_summaries(
+    bot: Bot,
+    summaries: SummaryStore,
+    chat_id: int,
+    stored: StoredTranscript,
+    rendered: list[str],
+    is_multipart: bool,
+) -> None:
+    """Replace the transcript with one labeled summary per provider."""
+    if not rendered:
+        return
+    if not await _edit_message(bot, chat_id, stored.anchor_id, rendered[0], _summary_keyboard("full", is_multipart)):
         return
     for message_id in stored.message_ids[1:]:
         await _delete_quietly(bot, chat_id, message_id)
-    stored.message_ids = [stored.anchor_id]
+    message_ids = [stored.anchor_id]
+    for text in rendered[1:]:
+        sent = await bot.send_message(
+            chat_id,
+            text,
+            message_thread_id=stored.thread_id,
+            reply_parameters=ReplyParameters(message_id=stored.anchor_id, allow_sending_without_reply=True),
+        )
+        message_ids.append(sent.message_id)
+        summaries.bind(chat_id, sent.message_id, stored)
+    stored.message_ids = message_ids
 
 
 async def _show_full_text(bot: Bot, summaries: SummaryStore, chat_id: int, stored: StoredTranscript) -> None:
+    for message_id in stored.message_ids[1:]:
+        await _delete_quietly(bot, chat_id, message_id)
+    stored.message_ids = [stored.anchor_id]
     chunks = stored.chunks
     is_multipart = len(chunks) > 1
     summary_button = _summary_keyboard("summary", is_multipart)

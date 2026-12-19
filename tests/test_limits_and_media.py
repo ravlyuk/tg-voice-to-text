@@ -108,9 +108,9 @@ def test_summary_store_keys_by_text() -> None:
     assert key != summaries.summary_key(1, 2, "інший текст")
     summaries.start_loading(key)
     assert summaries.is_loading(key)
-    summaries.finish_loading(key, "вижимка")
+    summaries.finish_loading(key, ["вижимка"])
     assert not summaries.is_loading(key)
-    assert summaries.summary(key) == "вижимка"
+    assert summaries.summary(key) == ["вижимка"]
     assert not can_summarize("а" * 200)
     assert can_summarize("а" * 201)
 

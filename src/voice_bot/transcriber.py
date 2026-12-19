@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,21 @@ GEMINI_AUDIO_MODELS = ("gemini-transcribe-1", "gemini-3.5-transcribe", "gemini-3
 GEMINI_VIDEO_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash")
 GEMINI_SUMMARY_MODELS = ("gemini-3.5-flash", "gemini-3.8-flash")
 GEMINI_LANGUAGE_CODES = ("uk", "ru", "en")
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderSummary:
+    """One provider's summary of the same transcript."""
+
+    label: str
+    text: str = ""
+    error: str | None = None
+
+
+def render_summary(item: ProviderSummary) -> str:
+    body = item.text if item.text else f"⚠️ {item.error or texts.SUMMARY_EMPTY}"
+    return f"{item.label}\n\n{body}"
+
 
 TRANSCRIBE_PROMPT = (
     "Transcribe the speech in this {media} verbatim in the speaker's language and its usual script. "
@@ -111,59 +127,71 @@ class Transcriber:
         finally:
             await gemini.delete_quietly(uploaded.name)
 
-    async def summarize(self, transcript: str) -> str:
+    async def summarize_each(self, transcript: str) -> list[ProviderSummary]:
+        """One summary per provider, so Groq and Gemini can be compared on the same text."""
         if not self.is_available:
             raise UserFacingError(texts.UNAVAILABLE)
         prompt = SUMMARY_PROMPT + transcript
-        last_error: ApiError | None = None
-        last_failure: Exception | None = None
-
-        if self._groq is not None and self._cooldowns.has_available(GROQ_SUMMARY_MODELS):
-            groq = self._groq
-            try:
-                summary = format_summary(
-                    await run_with_fallback(
-                        GROQ_SUMMARY_MODELS, self._cooldowns, lambda model: groq.chat(model, prompt)
-                    )
-                )
-                if summary or self._gemini is None:
-                    return _finalize_summary(summary)
-            except ApiError as error:
-                logger.warning("provider=groq summary failed status=%s, falling back", error.status)
-                last_error = error
-            except AllModelsExhaustedError:
-                pass
-            except httpx.HTTPError as error:
-                last_failure = error
-
+        results: list[ProviderSummary] = []
+        if self._groq is not None:
+            results.append(await self._groq_summary(prompt))
         if self._gemini is not None:
-            gemini = self._gemini
-            request = {"contents": [{"parts": [{"text": prompt}]}]}
-            try:
-                return _finalize_summary(
-                    await run_with_fallback(
-                        GEMINI_SUMMARY_MODELS, self._cooldowns, lambda model: gemini.generate(model, request)
-                    )
-                )
-            except ApiError as error:
-                last_error = error
-            except AllModelsExhaustedError:
-                pass
-            except httpx.HTTPError as error:
-                last_failure = error
+            results.append(await self._gemini_summary(prompt))
+        if not results or all(item.error for item in results):
+            error = next((item.error for item in results if item.error), texts.SUMMARY_EMPTY)
+            raise UserFacingError(error)
+        return results
 
-        if last_error is not None:
-            raise UserFacingError(describe_api_error(last_error))
-        if last_failure is not None:
-            raise UserFacingError(_describe_failure(last_failure))
-        raise UserFacingError(texts.QUOTA_EXHAUSTED)
+    async def _groq_summary(self, prompt: str) -> ProviderSummary:
+        label = GROQ_SUMMARY_MODELS[0]
+        if not self._cooldowns.has_available(GROQ_SUMMARY_MODELS):
+            return ProviderSummary(label, error=texts.QUOTA_EXHAUSTED)
+        groq = self._groq
+        assert groq is not None
+        try:
+            text = format_summary(
+                await run_with_fallback(GROQ_SUMMARY_MODELS, self._cooldowns, lambda model: groq.chat(model, prompt))
+            )
+        except ApiError as error:
+            logger.warning("provider=groq summary failed status=%s", error.status)
+            return ProviderSummary(label, error=describe_api_error(error))
+        except AllModelsExhaustedError:
+            return ProviderSummary(label, error=texts.QUOTA_EXHAUSTED)
+        except httpx.HTTPError as error:
+            logger.warning("provider=groq summary failed error=%s", type(error).__name__)
+            return ProviderSummary(label, error=_describe_failure(error))
+        if not text:
+            return ProviderSummary(label, error=texts.SUMMARY_EMPTY)
+        return ProviderSummary(label, text=text)
 
+    async def _gemini_summary(self, prompt: str) -> ProviderSummary:
+        if not self._cooldowns.has_available(GEMINI_SUMMARY_MODELS):
+            return ProviderSummary("Gemini", error=texts.QUOTA_EXHAUSTED)
+        gemini = self._gemini
+        assert gemini is not None
+        last_model = GEMINI_SUMMARY_MODELS[0]
 
-def _finalize_summary(raw: str) -> str:
-    summary = format_summary(raw)
-    if not summary:
-        raise UserFacingError(texts.SUMMARY_EMPTY)
-    return summary
+        async def generate(model: str) -> str:
+            nonlocal last_model
+            last_model = model
+            request: dict[str, Any] = {"contents": [{"parts": [{"text": prompt}]}]}
+            if model == "gemini-3.8-flash":
+                request["generationConfig"] = {"thinkingConfig": {"thinkingLevel": "LOW"}}
+            return await gemini.generate(model, request)
+
+        try:
+            text = format_summary(await run_with_fallback(GEMINI_SUMMARY_MODELS, self._cooldowns, generate))
+        except ApiError as error:
+            logger.warning("provider=gemini summary failed status=%s", error.status)
+            return ProviderSummary(last_model, error=describe_api_error(error))
+        except AllModelsExhaustedError:
+            return ProviderSummary("Gemini", error=texts.QUOTA_EXHAUSTED)
+        except httpx.HTTPError as error:
+            logger.warning("provider=gemini summary failed error=%s", type(error).__name__)
+            return ProviderSummary(last_model, error=_describe_failure(error))
+        if not text:
+            return ProviderSummary(last_model, error=texts.SUMMARY_EMPTY)
+        return ProviderSummary(last_model, text=text)
 
 
 def _describe_failure(error: Exception) -> str:

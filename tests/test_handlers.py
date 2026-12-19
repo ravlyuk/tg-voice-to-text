@@ -71,10 +71,15 @@ class FakeTranscriber:
             raise UserFacingError(self.error)
         return self.text
 
-    async def summarize(self, transcript: str) -> str:
+    async def summarize_each(self, transcript: str) -> list:
+        from voice_bot.transcriber import ProviderSummary
+
         self.summary_calls += 1
         await asyncio.sleep(0.01)
-        return "• Плани на тиждень"
+        return [
+            ProviderSummary("openai/gpt-oss-120b", "• Плани на тиждень"),
+            ProviderSummary("gemini-3.5-flash", "• Інший план"),
+        ]
 
 
 @pytest.fixture
@@ -146,8 +151,10 @@ async def test_long_transcript_stays_in_one_message(app) -> None:
 
     summary = session.of_type(EditMessageText)[-1]
     assert summary.message_id == edited.message_id
-    assert summary.text == "• Плани на тиждень"
+    assert summary.text == "openai/gpt-oss-120b\n\n• Плани на тиждень"
     assert summary.reply_markup.inline_keyboard[0][0].text == texts.FULL_TEXT_BUTTON
+    extra = [message for message in session.of_type(SendMessage) if message.text != texts.PROCESSING]
+    assert [message.text for message in extra] == ["gemini-3.5-flash\n\n• Інший план"]
     assert session.of_type(DeleteMessage) == []
 
     full = Message(message_id=edited.message_id, date=NOW, chat=CHAT, text=summary.text)
@@ -157,7 +164,7 @@ async def test_long_transcript_stays_in_one_message(app) -> None:
     restored = session.of_type(EditMessageText)[-1]
     assert restored.rich_message is not None and "абвг" in (restored.rich_message.html or "")
     assert restored.reply_markup.inline_keyboard[0][0].text == texts.SUMMARY_BUTTON
-    assert [message for message in session.of_type(SendMessage) if message.text != texts.PROCESSING] == []
+    assert session.of_type(DeleteMessage)[-1].message_id == session.outgoing_ids[-1]
 
 
 async def test_short_transcript_has_no_summary_button(app) -> None:
@@ -200,13 +207,14 @@ async def test_summary_toggle_and_repeat_press_ignored_while_loading(app) -> Non
     answers = [answer.text for answer in session.of_type(AnswerCallbackQuery)]
     assert answers.count(texts.SUMMARY_LOADING) == 2
     summary_edit = session.of_type(EditMessageText)[-1]
-    assert summary_edit.text == "• Плани на тиждень"
+    assert summary_edit.text == "openai/gpt-oss-120b\n\n• Плани на тиждень"
     assert summary_edit.reply_markup.inline_keyboard[0][0].text == texts.FULL_TEXT_BUTTON
+    assert session.of_type(SendMessage)[-1].text == "gemini-3.5-flash\n\n• Інший план"
 
     await dispatcher.feed_update(bot, press("full", 102))
     assert session.of_type(EditMessageText)[-1].text == LONG_TEXT.strip()
     await dispatcher.feed_update(bot, press("summary", 103))
-    assert session.of_type(EditMessageText)[-1].text == "• Плани на тиждень"
+    assert session.of_type(EditMessageText)[-1].text == "openai/gpt-oss-120b\n\n• Плани на тиждень"
     assert transcriber.summary_calls == 1
 
 

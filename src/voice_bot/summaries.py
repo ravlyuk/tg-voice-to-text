@@ -50,7 +50,7 @@ class SummaryStore:
 
     def __init__(self, capacity: int = 10_000) -> None:
         self._transcripts: _BoundedDict[MessageKey, StoredTranscript] = _BoundedDict(capacity)
-        self._summaries: _BoundedDict[SummaryKey, str] = _BoundedDict(capacity)
+        self._summaries: _BoundedDict[SummaryKey, list[str]] = _BoundedDict(capacity)
         self._loading: set[SummaryKey] = set()
 
     @staticmethod
@@ -76,7 +76,7 @@ class SummaryStore:
     def transcript(self, chat_id: int, message_id: int) -> StoredTranscript | None:
         return self._transcripts.get((chat_id, message_id))
 
-    def summary(self, key: SummaryKey) -> str | None:
+    def summary(self, key: SummaryKey) -> list[str] | None:
         return self._summaries.get(key)
 
     def is_loading(self, key: SummaryKey) -> bool:
@@ -85,7 +85,7 @@ class SummaryStore:
     def start_loading(self, key: SummaryKey) -> None:
         self._loading.add(key)
 
-    def finish_loading(self, key: SummaryKey, summary: str | None) -> None:
+    def finish_loading(self, key: SummaryKey, summaries: list[str] | None) -> None:
         self._loading.discard(key)
-        if summary:
-            self._summaries.put(key, summary)
+        if summaries:
+            self._summaries.put(key, summaries)

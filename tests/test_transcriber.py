@@ -176,8 +176,11 @@ async def test_summary_groq_then_gemini_with_bullets() -> None:
         200, json=_gemini_text("- перше\n* друге")
     )
     async with httpx.AsyncClient() as http:
-        summary = await _transcriber(http).summarize("довгий текст")
-    assert summary == "• перше\n• друге"
+        summaries = await _transcriber(http).summarize_each("довгий текст")
+    assert summaries[0].label == "openai/gpt-oss-120b"
+    assert summaries[0].error
+    assert summaries[1].label == "gemini-3.5-flash"
+    assert summaries[1].text == "• перше\n• друге"
     body = json.loads(groq.calls.last.request.content)
     assert body["model"] == "openai/gpt-oss-120b"
     assert body["reasoning_effort"] == "low"
