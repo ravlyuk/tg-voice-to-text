@@ -1,6 +1,5 @@
 import logging
 import tempfile
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Literal
 
@@ -26,7 +25,7 @@ from voice_bot.limits import Rejected, TranscriptionGate
 from voice_bot.media import VIDEO_MP4, ExtractionStatus, extract_audio, normalize_audio_mime
 from voice_bot.summaries import StoredTranscript, SummaryStore, can_summarize
 from voice_bot.text_utils import TELEGRAM_TEXT_LIMIT, rich_html, split_for_telegram
-from voice_bot.transcriber import ModelTranscript, Transcriber, render_variant
+from voice_bot.transcriber import Transcriber
 
 logger = logging.getLogger(__name__)
 
@@ -98,50 +97,9 @@ async def handle_voice(
         await _show(status, rejection.message)
         return
 
-    origin_id = status.reply_to_message.message_id if status.reply_to_message else status.message_id
-    thread_id = status.message_thread_id if status.is_topic_message else None
-    progress = status
-    holds_result = False
-    streamed = False
-
-    async def show_model(model: str) -> None:
-        nonlocal progress, holds_result
-        label = f"⏳ {model}"
-        if holds_result:
-            progress = await bot.send_message(
-                status.chat.id,
-                label,
-                message_thread_id=thread_id,
-                reply_parameters=ReplyParameters(message_id=origin_id, allow_sending_without_reply=True),
-            )
-            holds_result = False
-            return
-        try:
-            await progress.edit_text(label)
-        except TelegramBadRequest as error:
-            logger.debug("progress edit failed error=%s", type(error).__name__)
-
-    async def on_variant(variant: ModelTranscript) -> None:
-        nonlocal holds_result, streamed
-        streamed = True
-        visible = render_variant(variant)
-        shown = await _publish(
-            bot,
-            progress,
-            visible,
-            _variant_markup(variant),
-            edit=not holds_result,
-            reply_to=origin_id,
-            thread_id=thread_id,
-        )
-        speech = variant.text.strip()
-        if not variant.error and speech and can_summarize(speech):
-            summaries.remember_transcript(shown.chat.id, [shown.message_id], speech, [visible], thread_id)
-        holds_result = True
-
     async with admission:
         try:
-            variants = await _transcribe(bot, message, temp_dir, transcriber, show_model, on_variant)
+            transcript = await _transcribe(bot, message, temp_dir, transcriber)
         except UserFacingError as error:
             await admission.refund()
             await _show(status, f"⚠️ {error.message}")
@@ -152,32 +110,10 @@ async def handle_voice(
             await _show(status, f"⚠️ {texts.GENERIC_ERROR.format(provider='AI', message=type(error).__name__)}")
             return
 
-    if streamed:
-        return
-    if variants is None:
-        await _show(status, texts.NO_SPEECH)
-        return
-    if not variants:
-        await _show(status, texts.UNAVAILABLE)
-        return
-    await _deliver_variants(bot, status, variants, summaries)
+    await _deliver_transcript(bot, status, transcript, summaries)
 
 
-def _variant_markup(variant: ModelTranscript) -> InlineKeyboardMarkup | None:
-    speech = variant.text.strip()
-    if variant.error or not speech or not can_summarize(speech):
-        return None
-    return _summary_keyboard("summary", False)
-
-
-async def _transcribe(
-    bot: Bot,
-    message: Message,
-    temp_dir: Path | None,
-    transcriber: Transcriber,
-    on_model: Callable[[str], Awaitable[None]],
-    on_variant: Callable[[ModelTranscript], Awaitable[None]],
-) -> list[ModelTranscript] | None:
+async def _transcribe(bot: Bot, message: Message, temp_dir: Path | None, transcriber: Transcriber) -> str:
     """Download into a private temp dir that is removed (with any extracted track) before returning."""
     is_video = message.video_note is not None
     media = message.video_note or message.voice
@@ -187,19 +123,14 @@ async def _transcribe(
         await _download(bot, media.file_id, source)
         if not is_video:
             assert message.voice is not None
-            mime = normalize_audio_mime(message.voice.mime_type)
-            return await transcriber.transcribe_all(
-                source, mime, is_video=False, on_model=on_model, on_variant=on_variant
-            )
+            return await transcriber.transcribe(source, normalize_audio_mime(message.voice.mime_type), is_video=False)
 
         extraction = await extract_audio(source)
         if extraction.status is ExtractionStatus.NO_AUDIO:
-            return None
+            return ""
         if extraction.status is ExtractionStatus.OK and extraction.path and extraction.mime:
-            return await transcriber.transcribe_all(
-                extraction.path, extraction.mime, False, on_model=on_model, on_variant=on_variant
-            )
-        return await transcriber.transcribe_all(source, VIDEO_MP4, True, on_model=on_model, on_variant=on_variant)
+            return await transcriber.transcribe(extraction.path, extraction.mime, is_video=False)
+        return await transcriber.transcribe(source, VIDEO_MP4, is_video=True)
 
 
 async def _download(bot: Bot, file_id: str, destination: Path) -> None:
@@ -220,82 +151,20 @@ async def _download(bot: Bot, file_id: str, destination: Path) -> None:
         raise UserFacingError(texts.DOWNLOAD_FAILED) from None
 
 
-async def _deliver_variants(
-    bot: Bot, status: Message, variants: list[ModelTranscript], summaries: SummaryStore
-) -> None:
-    origin_id = status.reply_to_message.message_id if status.reply_to_message else status.message_id
-    thread_id = status.message_thread_id if status.is_topic_message else None
-    for index, variant in enumerate(variants):
-        visible = render_variant(variant)
-        speech = None if variant.error or not variant.text.strip() else variant.text
-        markup = _summary_keyboard("summary", False) if speech and can_summarize(speech) else None
-        shown = await _publish(bot, status, visible, markup, edit=index == 0, reply_to=origin_id, thread_id=thread_id)
-        if speech and markup is not None:
-            summaries.remember_transcript(shown.chat.id, [shown.message_id], speech, [visible], thread_id)
-
-
-async def _publish(
-    bot: Bot,
-    status: Message,
-    visible: str,
-    markup: InlineKeyboardMarkup | None,
-    *,
-    edit: bool,
-    reply_to: int,
-    thread_id: int | None,
-) -> Message:
-    if len(visible) <= TELEGRAM_TEXT_LIMIT:
-        if edit:
-            return await _show(status, visible, markup)
-        return await bot.send_message(
-            status.chat.id,
-            visible,
-            message_thread_id=thread_id,
-            reply_parameters=ReplyParameters(message_id=reply_to, allow_sending_without_reply=True),
-            reply_markup=markup,
-        )
-    rich = InputRichMessage(html=rich_html(visible))
-    if edit:
-        try:
-            edited = await status.edit_text(rich_message=rich, reply_markup=markup)
-            return edited if isinstance(edited, Message) else status
-        except TelegramBadRequest as error:
-            logger.warning("rich transcript failed error=%s", type(error).__name__)
-            shown, _, _ = await _show_long_transcript(bot, status, visible, markup)
-            return shown
-    try:
-        return await bot.send_rich_message(
-            chat_id=status.chat.id,
-            rich_message=rich,
-            message_thread_id=thread_id,
-            reply_parameters=ReplyParameters(message_id=reply_to, allow_sending_without_reply=True),
-            reply_markup=markup,
-        )
-    except TelegramBadRequest as error:
-        logger.warning("rich transcript failed error=%s", type(error).__name__)
-        return await _send_plain_chunks(bot, status, visible, markup, reply_to, thread_id)
-
-
-async def _send_plain_chunks(
-    bot: Bot,
-    status: Message,
-    visible: str,
-    markup: InlineKeyboardMarkup | None,
-    reply_to: int,
-    thread_id: int | None,
-) -> Message:
-    chunks = split_for_telegram(visible)
-    shown = status
-    for index, chunk in enumerate(chunks):
-        is_last = index == len(chunks) - 1
-        shown = await bot.send_message(
-            status.chat.id,
-            chunk,
-            message_thread_id=thread_id,
-            reply_parameters=ReplyParameters(message_id=reply_to, allow_sending_without_reply=True),
-            reply_markup=markup if is_last else None,
-        )
-    return shown
+async def _deliver_transcript(bot: Bot, status: Message, transcript: str, summaries: SummaryStore) -> None:
+    if not transcript.strip():
+        await _show(status, texts.NO_SPEECH)
+        return
+    wants_summary = can_summarize(transcript)
+    markup = _summary_keyboard("summary", False) if wants_summary else None
+    if len(transcript) <= TELEGRAM_TEXT_LIMIT:
+        shown = await _show(status, transcript, markup)
+        chunks, message_ids = [transcript], [shown.message_id]
+    else:
+        shown, chunks, message_ids = await _show_long_transcript(bot, status, transcript, markup)
+    if wants_summary:
+        thread_id = shown.message_thread_id if shown.is_topic_message else None
+        summaries.remember_transcript(shown.chat.id, message_ids, transcript, chunks, thread_id)
 
 
 async def _show_long_transcript(
